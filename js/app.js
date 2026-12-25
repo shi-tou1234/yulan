@@ -304,7 +304,7 @@ function init() {
     } catch (e) {
         console.warn('localStorage 不可用');
     }
-    editor.value = savedContent || defaultContent;
+    editor.value = savedContent ?? defaultContent;
 
     console.log('内容加载完成，长度:', editor.value.length);
 
@@ -342,6 +342,15 @@ function showFatalError(title, message) {
 // ===== 事件绑定 =====
 function bindEvents() {
     console.log('绑定事件...');
+
+    // 只提交本页待保存的修改，避免只读标签页覆盖其他标签页的草稿。
+    const flushPending = () => {
+        if (autoSaveTimer !== null) saveToStorage();
+    };
+    window.addEventListener('pagehide', flushPending);
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) flushPending();
+    });
 
     // 编辑器输入事件：预览渲染走防抖，字数统计与自动保存即时执行
     editor.addEventListener('input', function() {
@@ -1343,6 +1352,57 @@ function bindDerivationEvents() {
 }
 
 // ===== Markdown 渲染 =====
+let rendererReady = false;
+function configureMarkdown() {
+    if (rendererReady) return;
+    // 配置 marked
+    marked.setOptions({
+        breaks: true,
+        gfm: true,
+        headerIds: true,
+        mangle: false,
+        sanitize: false,
+        smartLists: true,
+        smartypants: false,
+        xhtml: false
+    });
+
+    // 自定义渲染器
+    const renderer = new marked.Renderer();
+
+    // 自定义代码块渲染（添加复制按钮）
+    renderer.code = function(code, language) {
+        const validLanguage = language && typeof hljs !== 'undefined' && hljs.getLanguage(language) ? language : 'plaintext';
+        const codeId = 'code-' + Math.random().toString(36).slice(-8);
+        return `<pre><button class="copy-code-btn" data-target="${codeId}" title="复制代码">复制</button><code id="${codeId}" class="hljs language-${validLanguage}">${escapeHtml(code)}</code></pre>`;
+    };
+
+    // 自定义任务列表渲染
+    renderer.listitem = function(text, task, checked) {
+        if (task) {
+            return `<li class="task-list-item"><input type="checkbox" ${checked ? 'checked' : ''} disabled> ${text}</li>`;
+        }
+        return `<li>${text}</li>`;
+    };
+
+    // 自定义图片渲染（支持 figure 包裹）
+    renderer.image = function(href, title, text) {
+        if (title) {
+            return `<figure><img src="${href}" alt="${escapeHtml(text)}" title="${escapeHtml(title)}"><figcaption>${escapeHtml(title)}</figcaption></figure>`;
+        }
+        return `<img src="${href}" alt="${escapeHtml(text)}" title="${title || ''}">`;
+    };
+
+    // 自定义链接渲染（添加 target="_blank"）
+    renderer.link = function(href, title, text) {
+        const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+        return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noopener noreferrer">${text}</a>`;
+    };
+
+    marked.use({ renderer });
+    rendererReady = true;
+}
+
 function renderMarkdown(markdown) {
     if (!markdown) return '';
 
@@ -1350,51 +1410,7 @@ function renderMarkdown(markdown) {
         // 预处理自定义语法（在 marked 解析之前）
         let processedMd = preprocessCustomSyntax(markdown);
 
-        // 配置 marked
-        marked.setOptions({
-            breaks: true,
-            gfm: true,
-            headerIds: true,
-            mangle: false,
-            sanitize: false,
-            smartLists: true,
-            smartypants: false,
-            xhtml: false
-        });
-
-        // 自定义渲染器
-        const renderer = new marked.Renderer();
-
-        // 自定义代码块渲染（添加复制按钮）
-        renderer.code = function(code, language) {
-            const validLanguage = language && hljs.getLanguage(language) ? language : 'plaintext';
-            const codeId = 'code-' + Math.random().toString(36).slice(-8);
-            return `<pre><button class="copy-code-btn" data-target="${codeId}" title="复制代码">复制</button><code id="${codeId}" class="hljs language-${validLanguage}">${escapeHtml(code)}</code></pre>`;
-        };
-
-        // 自定义任务列表渲染
-        renderer.listitem = function(text, task, checked) {
-            if (task) {
-                return `<li class="task-list-item"><input type="checkbox" ${checked ? 'checked' : ''} disabled> ${text}</li>`;
-            }
-            return `<li>${text}</li>`;
-        };
-
-        // 自定义图片渲染（支持 figure 包裹）
-        renderer.image = function(href, title, text) {
-            if (title) {
-                return `<figure><img src="${href}" alt="${escapeHtml(text)}" title="${escapeHtml(title)}"><figcaption>${escapeHtml(title)}</figcaption></figure>`;
-            }
-            return `<img src="${href}" alt="${escapeHtml(text)}" title="${title || ''}">`;
-        };
-
-        // 自定义链接渲染（添加 target="_blank"）
-        renderer.link = function(href, title, text) {
-            const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
-            return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noopener noreferrer">${text}</a>`;
-        };
-
-        marked.use({ renderer });
+        configureMarkdown();
 
         // 渲染 Markdown
         let html = marked.parse(processedMd);
@@ -1496,24 +1512,28 @@ function updateWordCount() {
 }
 
 // ===== 自动保存 =====
+function setSaveStatus(text) {
+    const status = document.getElementById('save-status');
+    if (status && status.textContent !== text) status.textContent = text;
+}
+
 function scheduleAutoSave() {
-    if (autoSaveTimer) {
-        clearTimeout(autoSaveTimer);
-    }
+    clearTimeout(autoSaveTimer);
+    setSaveStatus('待保存');
     autoSaveTimer = setTimeout(saveToStorage, 1000);
 }
 
 function saveToStorage() {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
     try {
-        if (editor) {
-            localStorage.setItem('markdown-preview-content', editor.value);
-        }
+        localStorage.setItem('markdown-preview-content', editor.value);
+        setSaveStatus('已保存到本机');
     } catch (e) {
-        console.warn('保存到 localStorage 失败');
+        setSaveStatus('保存失败，请导出');
     }
 }
 
-// ===== 主题切换 =====
 function setTheme(theme) {
     document.documentElement.setAttribute('data-theme', theme);
     currentTheme = theme;
